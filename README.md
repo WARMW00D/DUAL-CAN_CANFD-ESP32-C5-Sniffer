@@ -17,7 +17,7 @@ The device is a **passive sniffer-logger**: both CAN controllers run in listen-o
 - Microsecond receive timestamps and periodic anchors to the system clock.
 - Binary logs compressed with **heatshrink (LZSS)**.
 - **PCF8563 RTC** for date and time at startup.
-- Wi-Fi access point: 5 GHz, channel 36, with fallback to 2.4 GHz, channel 6 if AP startup fails.
+- The Wi-Fi access point defaults to **5 GHz on channel 48** (`AP_PREFER_5GHZ 1`). On startup failure it falls back to 2.4 GHz on channel 11. Wi-Fi transmit power is capped at 7.5 dBm (`AP_MAX_TX_POWER = 30`) and power save is disabled (`WIFI_PS_NONE`). The serial log reports the verified driver limit.
 - Russian / English web interface; language and bus settings are saved in NVS.
 - Downloads of individual logs or a whole date folder as TAR.
 - Received / dropped frame counters and an error log.
@@ -32,6 +32,7 @@ The device is a **passive sniffer-logger**: both CAN controllers run in listen-o
 | [`dual_can_fd_sniffer.ino`](dual_can_fd_sniffer.ino) | ESP32-C5 firmware |
 | [`src/heatshrink/`](src/heatshrink/) | Third-party heatshrink encoder sources |
 | [`docs/`](docs/) | Wiring diagrams, board photo and WeAct Studio CANFD V1 modification images |
+| [Wi-Fi download failure analysis](docs/WIFI_DOWNLOAD_DMA_RU.md) | Root cause, DMA memory fix and hardware tests (Russian) |
 | [`tools/log_unpack.py`](tools/log_unpack.py) | Binary log decompression and text export |
 | [`LICENSE`](LICENSE) | Project license |
 
@@ -124,6 +125,23 @@ The sketch uses the ESP32 core libraries and the bundled heatshrink sources. PCF
 4. Open **Bus settings** to enable channels, assign names (up to 7 bytes), and choose Classic CAN / CAN FD, the nominal bitrate and the FD data bitrate. Saving restarts the device.
 5. Open **Logs on card** to download individual files, download a day as TAR, or delete a date folder. **Error log** displays recorded errors and provides a clear button.
 
+### Wi-Fi downloads and diagnostics
+
+Both individual logs and daily TAR archives support HTTP `Range`, `If-Range` and `ETag` for resuming interrupted downloads. For a day archive, resume only while the day's logs stay unchanged. Choose **TAR at up to 256 KiB/s** to test a lower transfer rate.
+
+**Firmware 0.4.12** fixes the large-download stalls observed when reading from SD over Wi-Fi. The SD log assembly buffer (15,872 bytes) now lives in RTC FAST RAM, freeing DMA-capable SRAM for the Wi-Fi driver's transmit buffers. The CAN rings retain 32 KiB per bus. Hardware tests completed a 40 MB TAR on 2.4 GHz and a 251 MB TAR on 5 GHz with browser pause and resume. See the [failure analysis and test results](docs/WIFI_DOWNLOAD_DMA_RU.md) in Russian.
+
+While CAN logging is paused, downloads temporarily use the first CAN ring as a 32 KiB transfer buffer. The AP accepts one Wi-Fi client. The portal closes extra HTTP connections during a transfer and pins the client's ARP entry until the transfer ends. A download times out after 60 seconds without TCP progress.
+
+- **Wi-Fi test** in the portal offers 64 KiB and 12 MiB downloads from RAM. Use **Wi-Fi test with log** beside a file to repeat a sample from that log from RAM after closing the file.
+- Serial runs at 115200 baud. Set `DL_DEBUG 1` for detailed diagnostics. In `[WiFiMem]`, use `dmaFree` and `dmaMax` to check memory available to the Wi-Fi driver. General heap figures also include RTC FAST RAM. The incident report explains the remaining fields.
+- The optional `sd_kib=4` parameter changes an individual download to 4 KiB SD blocks for comparison.
+
+To resume on a computer, rerun the same command with the same output file:
+
+    curl.exe --fail -C - -o 2026-12-23.tar "http://192.168.4.1/download_tar?date=2026-12-23"
+    curl.exe --fail -C - -o can_0000.hs "http://192.168.4.1/download?file=/2026-12-23/can_0000.hs"
+
 **Connecting a Wi-Fi client pauses recording and closes the current log.** Frames received during the pause are discarded. When the client disconnects, Wi-Fi switches off and recording can resume after fresh traffic has arrived on any enabled channel. Without a client, the AP switches off after **5 minutes**. Reset the device to make the AP available again.
 
 To remove the card, press and hold **BOOT on the running device** for at least **100 ms**. The firmware disables CAN reception, closes the log, unmounts SD and stops Wi-Fi. Wait for `Card is safe to remove. Press RESET to continue.` in Serial. Press RESET to resume operation.
@@ -203,7 +221,7 @@ The C5CAN v1 header remains 58 bytes. Each 14-byte bus record stores: +0 bus ind
 
 ## SD card quality test
 
-Open the separate **SD card test** item on the portal home page and press **Run test**. Based on `c5_test_sd_spi.ino`, the test runs only at **20 MHz SPI**:
+Open the separate **SD card test** item on the portal home page and press **Run test**. Based on `c5_test_sd_spi.ino`, the test runs at the firmware's **20 MHz SPI** clock (`SD_SPI_HZ`):
 
 1. Write 4 MiB in 4 KB blocks using a deterministic pattern.
 2. Read the entire test file and verify every 32-bit word.

@@ -2,13 +2,16 @@
   dual_can_fd_sniffer — сниффер двух CAN-шин, бинарный лог на SD, портал.
   Плата: ESP32-C5 Mini, без PSRAM, без BLE.
   Сжатие: heatshrink (LZSS) — src/heatshrink/.
-  WiFi: 5 ГГц (Wi-Fi 6 / 802.11ax), канал 36 (не-DFS).
+  Диапазон Wi-Fi AP и канал задаются константами AP_PREFER_5GHZ, AP_2GHZ_CHANNEL и AP_5GHZ_CHANNEL.
 */
 #include "esp_wifi.h"
 #include "esp_twai.h"
 #include "esp_twai_onchip.h"
 #include "esp_timer.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
+#include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include <HWCDC.h>
 #include <Arduino.h>
 #include <WiFi.h>
@@ -19,9 +22,24 @@
 #include <sys/time.h>
 #include <Preferences.h>
 #include <stdarg.h>
+#include <errno.h>
+#include <lwip/sockets.h>
+#include <lwip/tcp.h>
+#include <lwip/priv/tcp_priv.h>
+#include <lwip/tcpip.h>
+#include <lwip/etharp.h>
 
 extern "C" {
   #include "src/heatshrink/heatshrink_encoder.h"
+}
+
+// Symbols exported by the closed Wi-Fi driver (libnet80211.a / libpp.a).
+extern "C" {
+  extern uint8_t g_ic[];            // +20: AP ic; ic+284/288/292: PS stations, queue limit, queued
+  extern uint8_t g_eb_list_desc[];  // 11 pool descriptors, 20 bytes each: +8 id, +12 size, +14 used, +16 limit
+  extern uint8_t g_lmac_cnt[];      // 11 pool statistic blocks, 12 bytes each: +10 alloc failure counter
+  void* ieee80211_search_node(int ifx, const void* ethFrame, int* errOut);
+  bool chm_is_at_home_channel(void);
 }
 
 // ---------- Пины ----------
@@ -51,13 +69,25 @@ extern "C" {
 #define STA_POLL_MS        200UL    // опрос числа клиентов точки доступа
 #define RING_BYTES         32768u   // байтовое кольцо на шину, степень двойки
 #define RING_MASK          (RING_BYTES - 1)
-#define FW_VERSION         "0.3.2"
+#define FW_VERSION         "0.4.12"
 #define BOOT_HOLD_MS       100
 
 #define AP_SSID       "C5-SNIFFER"
 #define AP_PASS       "canlogger"
+#define AP_PREFER_5GHZ 1  // 0: 2.4 GHz b/g/n, 1: 5 GHz a/n/ac/ax
+#define AP_5GHZ_CHANNEL 48
+#define AP_2GHZ_CHANNEL 11
+static constexpr int8_t AP_MAX_TX_POWER = 30;  // 7.5 dBm in quarter-dBm units
 #define AP_TIMEOUT_MS (5UL * 60UL * 1000UL)
 #define WEB_HOLD_MS   (5UL * 60UL * 1000UL)
+#define DOWNLOAD_STALL_MS 60000UL
+#define DOWNLOAD_STALL_LOG_MS 5000UL
+#define DOWNLOAD_SELECT_TIMEOUT_MS 2000UL
+#define DOWNLOAD_TCP_CHUNK 1436U
+#define DL_DEBUG 0  // 1: подробная диагностика скачивания (пулы Wi-Fi, TCP stall, ARP, стеки)
+static constexpr size_t SD_DOWNLOAD_BLOCK = 4096;
+static constexpr uint32_t TAR_SLOW_BYTES_PER_SEC = 256U * 1024;
+static constexpr uint32_t PORTAL_TEMP_PERIOD_MS = 5000;
 
 #define ERRLOG_PATH "/errors.log"
 #define ERRLOG_OLD_PATH "/errors.old.log"
@@ -92,7 +122,8 @@ struct BusCtx {
 };
 static BusCtx busCtx[2];
 
-alignas(4) static uint8_t wbuf[16384];   // буфер лога; на паузе — буфер портала и теста SD
+// В RTC FAST RAM (16 КБ): не занимает DMA-совместимую SRAM, нужную буферам передачи Wi-Fi.
+alignas(4) RTC_NOINIT_ATTR static uint8_t wbuf[15872];  // буфер лога; на паузе — буфер портала и теста SD
 static size_t  wlen = 0;
 static File    logFile;
 static bool    sdReady = false;
@@ -302,7 +333,21 @@ private:
 };
 
 static PCF8563 rtc;
-static WebServer server(80);
+
+class PortalWebServer : public WebServer {
+public:
+  using WebServer::WebServer;
+
+  // Close pending preconnect / parallel HTTP sockets that pile up in listen
+  // backlog while a synchronous download occupies loop(). Active client is kept.
+  void reapExtraClients() {
+    for (int i = 0; i < 8 && _server.hasClient(); i++) {
+      NetworkClient extra = _server.accept();
+      if (extra) extra.stop();
+    }
+  }
+};
+static PortalWebServer server(80);
 
 // ---------- HsLog ----------
 class HsLog {
@@ -441,6 +486,7 @@ static void closeLogFile(uint8_t reason) {
   appendBuf(rec, 6); flushToSd(); hsLog.end();
   logFile.flush(); logFile.close(); logFile = File(); logOpen = false;
   Serial.printf("LOG: closed %s (%u frames)\n", curLogPath, (unsigned)fileFrames);
+  if (DL_DEBUG) Serial.printf("[DL] logger stack min free %u B\n", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
   curLogPath[0] = 0;
 }
 
@@ -655,7 +701,7 @@ static void pageEnd() { server.sendContent("</body></html>"); server.sendContent
 void handleSetLang() {
   saveUiLanguage(server.arg("lang") == "en");
   String back = server.arg("back");
-  if (back != "/logs" && back != "/errors" && back != "/config" && back != "/sd-test" && back != "/clock") back = "/";
+  if (back != "/logs" && back != "/errors" && back != "/config" && back != "/sd-test" && back != "/wifi-test" && back != "/clock") back = "/";
   server.sendHeader("Location", back); server.send(303);
 }
 
@@ -711,7 +757,9 @@ void handleRoot() {
     rxStatus += "<li>" + TR("Принято CAN", "RX CAN") + String(i) + ": " + String((uint32_t)busCtx[i].rxCount) +
       " (" + TR("потеряно ", "dropped ") + String((uint32_t)busCtx[i].dropCount) +
       ", " + TR("ошибок шины ", "bus errors ") + String((uint32_t)busCtx[i].errCount) + ")</li>";
-  String html = htmlHead(TR("Сниффер C5", "C5 Sniffer")) +
+  String html;
+  html.reserve(6144);
+  html = htmlHead(TR("Сниффер C5", "C5 Sniffer")) +
     "<h2>" + TR("Состояние", "Status") + "</h2><ul>"
     "<li>" + TR("Состояние", "State") + ": <b>" + state + "</b></li>"
     "<li>" + TR("RTC", "RTC") + ": " + (rtc.present ? fmtDateTime(rtcT) : "not found") + "</li>"
@@ -724,7 +772,8 @@ void handleRoot() {
     "<p><a href='/logs'>" + TR("Логи на карте", "Logs on card") + "</a></p>"
     "<p><a href='/errors'>" + TR("Журнал ошибок", "Error log") + "</a></p>"
     "<p><a href='/clock'>" + TR("Дата и время", "Date and time") + "</a></p>"
-    "<p><a href='/sd-test'>" + TR("Тест SD-карты", "SD card test") + "</a></p></body></html>";
+    "<p><a href='/sd-test'>" + TR("Тест SD-карты", "SD card test") + "</a></p>"
+    "<p><a href='/wifi-test'>" + TR("Тест Wi-Fi", "Wi-Fi test") + "</a></p></body></html>";
   server.send(200, "text/html; charset=utf-8", html);
 }
 
@@ -743,7 +792,9 @@ static String htmlEscape(const String& value) {
 }
 
 void handleConfigPage() {
-  String html = htmlHead(TR("Настройки CAN", "CAN Settings")) +
+  String html;
+  html.reserve(8192);
+  html = htmlHead(TR("Настройки CAN", "CAN Settings")) +
     "<h2>" + TR("Настройки шин", "Bus settings") + "</h2><p><a href='/'>&larr; " + TR("на главную", "home") + "</a></p>"
     "<p>" + TR("CAN FD принимает также Classic CAN. Скорости должны соответствовать шине.",
                  "CAN FD also receives Classic CAN. Bitrates must match the bus.") + "</p>"
@@ -845,7 +896,9 @@ void handleClockPage() {
   time_t sys = time(nullptr);
   time_t external = rtc.present ? rtc.now() : 0;
   bool rtcValid = rtc.present && !rtc.lostPower() && clockValueValid((uint64_t)external);
-  String html = htmlHead(TR("Дата и время", "Date and time")) +
+  String html;
+  html.reserve(4096);
+  html = htmlHead(TR("Дата и время", "Date and time")) +
     "<h2>" + TR("Дата и время", "Date and time") + "</h2><p><a href='/'>" + TR("На главную", "Home") + "</a></p>"
     "<ul><li>" + TR("Системные часы (местное время)", "System clock (local time)") + ": " +
     (clockValueValid((uint64_t)sys) ? fmtDateTime(sys) : TR("не установлены", "not set")) + "</li>"
@@ -896,7 +949,7 @@ void handleClockSet() {
   server.send(200, "text/html; charset=utf-8", html);
 }
 
-// ---------- Тест качества SD: алгоритм c5_test_sd_spi, только 20 МГц ----------
+// ---------- Тест качества SD: алгоритм c5_test_sd_spi на частоте SD_SPI_HZ ----------
 static uint32_t sdPatternWord(uint32_t i) { return i * 2654435761u ^ (i >> 7); }
 
 static void sdTestFinish(const String& error) {
@@ -1002,9 +1055,11 @@ void handleSdTestStart() {
 }
 
 void handleSdTestPage() {
-  String html = htmlHead(TR("Тест SD-карты", "SD card test"));
+  String html;
+  html.reserve(4096);
+  html = htmlHead(TR("Тест SD-карты", "SD card test"));
   html += "<h2>" + TR("Тест SD-карты", "SD card test") + "</h2><p><a href='/'>" + TR("На главную", "Home") + "</a></p>"
-    "<p>SPI: <b>20 MHz</b>. " + TR("Запись/проверка 4 МиБ блоками 4 КБ, затем 20 секунд имитации лога: 1 КБ, пауза 5 мс, flush раз в секунду.",
+    "<p>SPI: <b>" + String(SD_SPI_HZ / 1000000UL) + " MHz</b>. " + TR("Запись/проверка 4 МиБ блоками 4 КБ, затем 20 секунд имитации лога: 1 КБ, пауза 5 мс, flush раз в секунду.",
                                     "Write/verify 4 MiB in 4 KB blocks, then 20 seconds of log simulation: 1 KB, 5 ms pause, flush every second.") + "</p>"
     "<p>" + TR("Запись CAN приостановлена на время теста и подключения к порталу. Проверка использует отдельный временный файл; существующие логи не изменяются.",
                  "CAN logging is paused during the test and portal connection. A separate temporary file is used; existing logs are unchanged.") + "</p>";
@@ -1043,14 +1098,14 @@ void tarWriteOctalField(uint8_t* header, int offset, int fieldLen, unsigned long
   header[offset + fieldLen - 1] = '\0';
 }
 
-void tarBuildHeader(uint8_t* header, const String& name, uint32_t size) {
+void tarBuildHeader(uint8_t* header, const char* name, uint32_t size, unsigned long mtime) {
   memset(header, 0, 512);
-  strncpy((char*)header, name.c_str(), 100);
+  strncpy((char*)header, name, 100);
   tarWriteOctalField(header, 100, 8, 0644);
   tarWriteOctalField(header, 108, 8, 0);
   tarWriteOctalField(header, 116, 8, 0);
   tarWriteOctalField(header, 124, 12, size);
-  tarWriteOctalField(header, 136, 12, (unsigned long)time(nullptr));
+  tarWriteOctalField(header, 136, 12, mtime);
   memset(header + 148, ' ', 8);
   header[156] = '0';
   memcpy(header + 257, "ustar", 5);
@@ -1063,103 +1118,698 @@ void tarBuildHeader(uint8_t* header, const String& name, uint32_t size) {
   header[154] = '\0'; header[155] = ' ';
 }
 
-bool dlSendAll(WiFiClient& client, const uint8_t* data, size_t len) {
-  uint32_t lastProgress = millis();
-  while (len > 0) {
-    if (!client.connected()) return false;
-    size_t n = client.write(data, len);
-    if (n > 0) { data += n; len -= n; lastProgress = millis(); }
-    else {
-      if (millis() - lastProgress > 15000) return false;
-      delay(2);
-    }
+static bool downloadReady() {
+  if (sdTest.running) {
+    server.send(409, "text/plain", "SD test running; wait until completion");
+    return false;
+  }
+  portalPause();
+  server.reapExtraClients();
+  static bool loggedLoopStack = false;
+  if (!loggedLoopStack) {
+    loggedLoopStack = true;
+    if (DL_DEBUG) Serial.printf("[DL] loop stack min free %u B\n", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  }
+  if (!pauseAck || !sdReady) {
+    Serial.printf("[DL] SD unavailable (paused=%d mounted=%d)\n", pauseAck, sdReady);
+    server.send(503, "text/plain", "SD card unavailable or logger still closing");
+    return false;
   }
   return true;
 }
 
-void handleDownloadTar() {
-  if (sdTest.running) { server.send(409, "text/plain", "SD test running; wait until completion"); return; }
-  String date = server.arg("date");
-  portalPause();
-  if (!isValidDateFolder(date) || !SD.exists("/" + date)) {
-    server.send(404, "text/plain", "Folder not found"); return;
-  }
-  uint64_t totalSize = 1024;
-  File dir = SD.open("/" + date);
-  if (!dir) { server.send(500, "text/plain", "SD error"); return; }
-  File f = dir.openNextFile();
-  while (f) {
-    if (!f.isDirectory()) {
-      size_t sz = f.size();
-      totalSize += 512 + ((sz + 511) / 512) * 512;
-    }
-    f = dir.openNextFile();
-  }
-  dir.close();
+static uint16_t tcpRemotePort(int fd) {
+  struct sockaddr_in peer;
+  socklen_t peerLen = sizeof(peer);
+  if (getpeername(fd, (struct sockaddr*)&peer, &peerLen) == 0) return ntohs(peer.sin_port);
+  return 0;
+}
 
-  String tarName = date + ".tar";
-  server.sendHeader("Content-Disposition", "attachment; filename=\"" + tarName + "\"");
-  server.setContentLength((size_t)totalSize);
-  server.send(200, "application/octet-stream", "");
+static bool ensureStaticArpForClient(int fd, ip4_addr_t* outIp, bool logResult) {
+  const uint16_t remotePort = tcpRemotePort(fd);
+  wifi_sta_list_t stations{};
+  if (esp_wifi_ap_get_sta_list(&stations) != ESP_OK || stations.num != 1) return false;
+
+  struct eth_addr mac;
+  memcpy(mac.addr, stations.sta[0].mac, sizeof(mac.addr));
+
+  LOCK_TCPIP_CORE();
+  struct tcp_pcb* match = nullptr;
+  for (struct tcp_pcb* pcb = tcp_active_pcbs; pcb; pcb = pcb->next) {
+    if (pcb->local_port == 80 && pcb->state == ESTABLISHED &&
+        (remotePort == 0 || pcb->remote_port == remotePort)) { match = pcb; break; }
+  }
+  bool ok = false;
+  if (match) {
+    const ip4_addr_t ip = *ip_2_ip4(&match->remote_ip);
+    const err_t err = etharp_add_static_entry(&ip, &mac);
+    ok = (err == ERR_OK);
+    if (ok && outIp) *outIp = ip;
+    if (logResult && DL_DEBUG) {
+      Serial.printf("[DL] ARP pin %u.%u.%u.%u err=%d\n",
+                    (unsigned)ip4_addr1(&ip), (unsigned)ip4_addr2(&ip),
+                    (unsigned)ip4_addr3(&ip), (unsigned)ip4_addr4(&ip), (int)err);
+    }
+  }
+  UNLOCK_TCPIP_CORE();
+  return ok;
+}
+
+struct ClientArpGuard {
+  bool active = false;
+  ip4_addr_t ip{};
+  explicit ClientArpGuard(int fd) {
+    active = ensureStaticArpForClient(fd, &ip, true);
+  }
+  ~ClientArpGuard() {
+    if (!active) return;
+    LOCK_TCPIP_CORE();
+    etharp_remove_static_entry(&ip);
+    UNLOCK_TCPIP_CORE();
+  }
+};
+
+static err_t kickTcpOutput(int fd) {
+  const uint16_t remotePort = tcpRemotePort(fd);
+  err_t err = ERR_OK;
+  LOCK_TCPIP_CORE();
+  for (struct tcp_pcb* pcb = tcp_active_pcbs; pcb; pcb = pcb->next) {
+    if (pcb->local_port == 80 && pcb->state == ESTABLISHED &&
+        (remotePort == 0 || pcb->remote_port == remotePort)) {
+      err = tcp_output(pcb);
+      break;
+    }
+  }
+  UNLOCK_TCPIP_CORE();
+  return err;
+}
+
+static uint32_t wifiRd32(const void* p) {
+  uint32_t value;
+  memcpy(&value, p, sizeof(value));
+  return value;
+}
+
+static uint16_t wifiRd16(const void* p) {
+  uint16_t value;
+  memcpy(&value, p, sizeof(value));
+  return value;
+}
+
+static void logWifiDriverState() {
+  if (!DL_DEBUG) return;
+  Serial.printf("[WiFiMem] dmaFree=%u dmaMax=%u rtcFree=%u internalFree=%u\n",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_RTCRAM),
+                (unsigned)ESP.getFreeHeap());
+  Serial.print("[WiFiBuf] id:size used/limit:");
+  for (unsigned i = 0; i < 11; ++i) {
+    const uint8_t* d = g_eb_list_desc + i * 20;
+    const unsigned id = d[8];
+    const unsigned blockSize = d[12];
+    const unsigned used = wifiRd16(d + 14);
+    const unsigned limit = wifiRd16(d + 16);
+    if (!id && !used && !limit) continue;
+    Serial.printf(" %u:%u %u/%u", id, blockSize, used, limit);
+  }
+  Serial.println();
+  Serial.print("[WiFiBuf] alloc fail counters:");
+  bool anyFail = false;
+  for (unsigned i = 0; i < 11; ++i) {
+    const uint8_t* d = g_eb_list_desc + i * 20;
+    const unsigned fails = wifiRd16(g_lmac_cnt + d[8] * 12 + 10);
+    if (!fails) continue;
+    anyFail = true;
+    Serial.printf(" %u:%u", (unsigned)d[8], fails);
+  }
+  Serial.println(anyFail ? "" : " none");
+
+  uint8_t eth[14] = {};
+  wifi_sta_list_t stations{};
+  const bool haveClient = esp_wifi_ap_get_sta_list(&stations) == ESP_OK && stations.num == 1;
+  if (haveClient) memcpy(eth, stations.sta[0].mac, 6);
+  eth[12] = 0x08;
+  eth[13] = 0x00;
+  uint32_t psStas = 0, psLimit = 0, psTotal = 0, nodeFlags = 0, nodeQlen = 0, searchErr = 0;
+  bool nodeFound = false;
+  noInterrupts();
+  const uint8_t* ap = (const uint8_t*)wifiRd32(g_ic + 20);
+  const bool home = chm_is_at_home_channel();
+  if (ap) {
+    psStas = wifiRd32(ap + 284);
+    psLimit = wifiRd32(ap + 288);
+    psTotal = wifiRd32(ap + 292);
+    if (haveClient) {
+      int err = 0;
+      const uint8_t* node = (const uint8_t*)ieee80211_search_node(1, eth, &err);
+      searchErr = (uint32_t)err;
+      if (node) {
+        nodeFound = true;
+        nodeFlags = wifiRd32(node + 12);
+        nodeQlen = wifiRd32(node + 268);
+      }
+    }
+  }
+  interrupts();
+  Serial.printf("[WiFiPS] home=%u staPs=%u total=%u/%u node=%u err=%lu flags=0x%lx psBit=%u qLen=%u\n",
+                (unsigned)home, (unsigned)psStas, (unsigned)psTotal, (unsigned)psLimit,
+                (unsigned)nodeFound, (unsigned long)searchErr, (unsigned long)nodeFlags,
+                (unsigned)((nodeFlags >> 4) & 1), (unsigned)nodeQlen);
+}
+
+static void logTcpStallDiag(int fd, int error, size_t queuedInBlock, size_t blockSize) {
+  if (!DL_DEBUG) return;
+  const uint16_t remotePort = tcpRemotePort(fd);
+  wifi_sta_list_t stations{};
+  int rssi = 0;
+  if (esp_wifi_ap_get_sta_list(&stations) == ESP_OK && stations.num > 0) rssi = stations.sta[0].rssi;
+
+  LOCK_TCPIP_CORE();
+  unsigned numPort80 = 0, numEstab = 0;
+  struct tcp_pcb* match = nullptr;
+  for (struct tcp_pcb* pcb = tcp_active_pcbs; pcb; pcb = pcb->next) {
+    if (pcb->local_port != 80) continue;
+    numPort80++;
+    if (pcb->state == ESTABLISHED) numEstab++;
+    if (!match && pcb->state == ESTABLISHED) match = pcb;
+    if (remotePort != 0 && pcb->remote_port == remotePort && pcb->state == ESTABLISHED) match = pcb;
+  }
+
+  if (match) {
+    const err_t outErr = tcp_output(match);
+    unsigned unackedSegs = 0, unsentSegs = 0;
+    for (struct tcp_seg* seg = match->unacked; seg && unackedSegs < 4096; seg = seg->next) unackedSegs++;
+    for (struct tcp_seg* seg = match->unsent; seg && unsentSegs < 4096; seg = seg->next) unsentSegs++;
+    const unsigned headLen = match->unsent ? match->unsent->len : 0;
+    const unsigned headPbufLen = (match->unsent && match->unsent->p) ? match->unsent->p->tot_len : 0;
+    const unsigned headPbufRef = (match->unsent && match->unsent->p) ? match->unsent->p->ref : 0;
+    const unsigned headPbufChain = (match->unsent && match->unsent->p && match->unsent->p->next) ? 1 : 0;
+    Serial.printf("[DL] Stall: errno=%d block %u/%u, snd_buf=%u snd_wnd=%u cwnd=%u in_flight=%lu rto=%d nrtx=%u flags=0x%x q=%u\n",
+                  error, (unsigned)queuedInBlock, (unsigned)blockSize,
+                  (unsigned)match->snd_buf, (unsigned)match->snd_wnd, (unsigned)match->cwnd,
+                  (unsigned long)(match->snd_nxt - match->lastack),
+                  (int)match->rto, (unsigned)match->nrtx, (unsigned)match->flags, (unsigned)match->snd_queuelen);
+    Serial.printf("[DL] Unsent: out_err=%d unsent=%u unacked=%u head_len=%u pbuf_len=%u ref=%u chain=%u; pcbs80=%u estab=%u; RSSI=%d heap=%u maxAlloc=%u\n",
+                  (int)outErr, unsentSegs, unackedSegs, headLen, headPbufLen, headPbufRef, headPbufChain,
+                  numPort80, numEstab, rssi, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  } else {
+    Serial.printf("[DL] Stall: errno=%d block %u/%u, TCP PCB not found; pcbs80=%u; RSSI=%d heap=%u maxAlloc=%u\n",
+                  error, (unsigned)queuedInBlock, (unsigned)blockSize, numPort80, rssi,
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  }
+  UNLOCK_TCPIP_CORE();
+  logWifiDriverState();
+}
+
+static bool dlSendAll(WiFiClient& client, const uint8_t* data, size_t len) {
+  const int fd = client.fd();
+  if (fd < 0) return false;
+
+  const size_t requested = len;
+  uint32_t lastProgress = millis();
+  uint32_t lastStallLog = lastProgress;
+  uint32_t lastReapMs = lastProgress;
+  int error = 0;
+
+  while (len > 0) {
+    fd_set writeSet;
+    FD_ZERO(&writeSet);
+    FD_SET(fd, &writeSet);
+    struct timeval timeout;
+    timeout.tv_sec = DOWNLOAD_SELECT_TIMEOUT_MS / 1000UL;
+    timeout.tv_usec = (DOWNLOAD_SELECT_TIMEOUT_MS % 1000UL) * 1000UL;
+    const int ready = ::select(fd + 1, nullptr, &writeSet, nullptr, &timeout);
+
+    if (ready < 0) {
+      error = errno;
+      if (error != EINTR) {
+        Serial.printf("[DL] select failed: errno=%d\n", error);
+        return false;
+      }
+    } else if (ready > 0 && FD_ISSET(fd, &writeSet)) {
+      while (len > 0) {
+        const size_t chunk = len < DOWNLOAD_TCP_CHUNK ? len : DOWNLOAD_TCP_CHUNK;
+        const int sent = ::send(fd, data, chunk, MSG_DONTWAIT);
+        if (sent > 0) {
+          data += sent;
+          len -= sent;
+          lastProgress = millis();
+          continue;
+        }
+        error = sent < 0 ? errno : 0;
+        if (error != 0 && error != EAGAIN && error != EWOULDBLOCK &&
+            error != EINTR && error != ENOBUFS && error != ENOMEM) {
+          Serial.printf("[DL] TCP send error: errno=%d\n", error);
+          return false;
+        }
+        break;
+      }
+    }
+
+    if (!len) break;
+    const uint32_t now = millis();
+    if (now - lastProgress >= DOWNLOAD_STALL_MS) {
+      Serial.printf("[DL] TCP stalled for %lu ms (errno=%d, queued %u/%u bytes in this block), chip %.1f C\n",
+                    (unsigned long)(now - lastProgress), error,
+                    (unsigned)(requested - len), (unsigned)requested, temperatureRead());
+      errLog("TCP stall >%lu s during download (%u/%u bytes in block)", DOWNLOAD_STALL_MS / 1000UL,
+             (unsigned)(requested - len), (unsigned)requested);
+      return false;
+    }
+    if (now - lastReapMs >= 500UL) {
+      lastReapMs = now;
+      server.reapExtraClients();
+    }
+    if (now - lastStallLog >= DOWNLOAD_STALL_LOG_MS) {
+      lastStallLog = now;
+      logTcpStallDiag(fd, error, requested - len, requested);
+    } else if (now - lastProgress >= 1000UL) {
+      ensureStaticArpForClient(fd, nullptr, false);
+      kickTcpOutput(fd);
+    }
+    delay(2);
+  }
+  return true;
+}
+
+static bool streamLogPayload(File& file, WiFiClient& client, size_t size, size_t block) {
+  uint8_t* const ramBuf = busCtx[0].ring;  // logger is paused; ring indices stay untouched
+  const size_t maxBlock = block < RING_BYTES ? block : RING_BYTES;
+  size_t offset = 0;
+  while (offset < size) {
+    const size_t remaining = size - offset;
+    const size_t chunk = remaining < maxBlock ? remaining : maxBlock;
+    const uint32_t readStarted = micros();
+    const size_t got = file.read(ramBuf, chunk);
+    const uint32_t readUs = micros() - readStarted;
+    if (got != chunk) {
+      Serial.printf("[DL] SD short read: %s at %u (%u/%u bytes)\n",
+                    file.name(), (unsigned)offset, (unsigned)got, (unsigned)chunk);
+      return false;
+    }
+    if (!dlSendAll(client, ramBuf, got)) {
+      Serial.printf("[DL] Transfer stopped: %s at chunk offset %u/%u, SD read %lu us\n",
+                    file.name(), (unsigned)offset, (unsigned)size, (unsigned long)readUs);
+      return false;
+    }
+    offset += got;
+  }
+  return true;
+}
+
+
+static bool parseByteRange(const char* header, size_t total, size_t& begin, size_t& end) {
+  if (strncmp(header, "bytes=", 6) != 0 || total == 0) return false;
+  const char* cursor = header + 6;
+  auto readNumber = [&cursor](size_t& value) {
+    if (*cursor < '0' || *cursor > '9') return false;
+    value = 0;
+    while (*cursor >= '0' && *cursor <= '9') {
+      const unsigned digit = *cursor++ - '0';
+      if (value > (SIZE_MAX - digit) / 10) return false;
+      value = value * 10 + digit;
+    }
+    return true;
+  };
+
+  if (*cursor == '-') {
+    ++cursor;
+    size_t tail;
+    if (!readNumber(tail) || *cursor || tail == 0) return false;
+    begin = tail < total ? total - tail : 0;
+    end = total;
+    return true;
+  }
+  if (!readNumber(begin) || begin >= total || *cursor != '-') return false;
+  ++cursor;
+  end = total;
+  if (!*cursor) return true;
+  size_t inclusive;
+  if (!readNumber(inclusive) || *cursor || inclusive < begin) return false;
+  if (inclusive < total - 1) end = inclusive + 1;
+  return true;
+}
+
+struct TarDownload {
+  WiFiClient& client;
+  const size_t begin;
+  const size_t end;
+  const bool slow = false;
+  size_t position = 0;
+  size_t buffered = 0;
+  size_t queued = 0;
+  uint32_t lastTempMs = millis();
+  uint8_t* const buf = busCtx[0].ring;  // borrowed from logger only while paused
+
+  // Advance over the full archive segment and select its part in this response.
+  size_t select(size_t length, size_t& skip) {
+    const size_t segmentStart = position;
+    position += length;
+    if (position <= begin || segmentStart >= end) return 0;
+    skip = segmentStart < begin ? begin - segmentStart : 0;
+    const size_t stop = position < end ? position : end;
+    return stop - segmentStart - skip;
+  }
+
+  bool flush() {
+    if (!buffered) return true;
+    const uint32_t started = millis();
+    if (!dlSendAll(client, buf, buffered)) return false;
+    queued += buffered;
+    if (slow) {
+      const uint32_t slotMs = (buffered * 1000 + TAR_SLOW_BYTES_PER_SEC - 1) / TAR_SLOW_BYTES_PER_SEC;
+      const uint32_t elapsedMs = millis() - started;
+      if (elapsedMs < slotMs) delay(slotMs - elapsedMs);
+    }
+    buffered = 0;
+    const uint32_t now = millis();
+    if (now - lastTempMs >= PORTAL_TEMP_PERIOD_MS) {
+      lastTempMs = now;
+      Serial.printf("[TEMP] TAR: chip %.1f C, queued %u bytes\n", temperatureRead(), (unsigned)queued);
+    }
+    return true;
+  }
+
+  bool addBytes(const uint8_t* data, size_t length) {
+    size_t skip = 0;
+    size_t remaining = select(length, skip);
+    data += skip;
+    while (remaining) {
+      const size_t free = RING_BYTES - buffered;
+      const size_t count = remaining < free ? remaining : free;
+      memcpy(buf + buffered, data, count);
+      buffered += count;
+      data += count;
+      remaining -= count;
+      if (buffered == RING_BYTES && !flush()) return false;
+    }
+    return true;
+  }
+
+  bool addFile(File& file, size_t length) {
+    size_t skip = 0;
+    size_t remaining = select(length, skip);
+    if (!remaining) return true;
+    if (skip && !file.seek(skip)) {
+      Serial.printf("[TAR] SD seek failed: %s at %u\n", file.name(), (unsigned)skip);
+      return false;
+    }
+    while (remaining) {
+      const size_t free = RING_BYTES - buffered;
+      const size_t count = remaining < free ? remaining : free;
+      if (file.read(buf + buffered, count) != count) {
+        Serial.printf("[TAR] SD read failed: %s at %u\n", file.name(), (unsigned)skip);
+        return false;
+      }
+      buffered += count;
+      skip += count;
+      remaining -= count;
+      if (buffered == RING_BYTES && !flush()) return false;
+    }
+    return true;
+  }
+};
+
+// Generate a cache validator from the metadata that determines the archive.
+static uint32_t tarManifestHash(uint32_t hash, const uint8_t* data, size_t length) {
+  while (length--) hash = (hash ^ *data++) * 16777619u;
+  return hash;
+}
+
+void handleDownloadTar() {
+  if (!downloadReady()) return;
+  const String date = server.arg("date");
+  if (!isValidDateFolder(date)) {
+    server.send(404, "text/plain", "Folder not found");
+    return;
+  }
+  File dir = SD.open("/" + date);
+  if (!dir || !dir.isDirectory()) {
+    server.send(404, "text/plain", "Folder not found");
+    return;
+  }
+
+  const bool resumable = server.arg("resume") != "0";
+  const uint32_t heapBeforeScan = ESP.getFreeHeap();
+  unsigned fileCount = 0;
+  uint64_t total = 1024;
+  uint32_t manifest = 2166136261u;
+  uint8_t header[512];
+  char tarName[64];
+  for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+    if (f.isDirectory()) continue;
+    const uint32_t size = f.size();
+    total += 512 + ((uint64_t(size) + 511) & ~uint64_t(511));
+    fileCount++;
+    if (resumable) {
+      snprintf(tarName, sizeof(tarName), "%s/%s", date.c_str(), f.name());
+      tarBuildHeader(header, tarName, size, (unsigned long)f.getLastWrite());
+      manifest = tarManifestHash(manifest, header, sizeof(header));
+    }
+  }
+  if (total > SIZE_MAX) {
+    server.send(413, "text/plain", "Day archive exceeds the download size limit");
+    return;
+  }
+  dir.rewindDirectory();
+
+  const size_t archiveSize = total;
+  char tag[32];
+  snprintf(tag, sizeof(tag), "\"tar-%08lx-%08lx\"", (unsigned long)manifest, (unsigned long)archiveSize);
+  const String ifRange = server.header("If-Range");
+  const String range = server.header("Range");
+  const bool partial = resumable && range.length() && (!ifRange.length() || ifRange == tag);
+  size_t begin = 0;
+  size_t end = archiveSize;
+  server.sendHeader("Accept-Ranges", resumable ? "bytes" : "none");
+  if (resumable) server.sendHeader("ETag", tag);
+  if (partial && !parseByteRange(range.c_str(), archiveSize, begin, end)) {
+    server.sendHeader("Content-Range", "bytes */" + String(archiveSize));
+    server.send(416, "text/plain", "Requested range is not available");
+    return;
+  }
+  if (partial) {
+    server.sendHeader("Content-Range",
+                      "bytes " + String(begin) + "-" + String(end - 1) + "/" + String(archiveSize));
+  }
+  server.sendHeader("Content-Disposition", "attachment; filename=\"" + date + ".tar\"");
+  server.setContentLength(end - begin);
+  const bool slow = server.arg("slow") == "1";
+  Serial.printf("[TAR] %s: %u files, bytes %u..%u of %u, %s, chip %.1f C, heap %u->%u (max %u)\n", date.c_str(),
+                fileCount, (unsigned)begin, (unsigned)(end - 1), (unsigned)archiveSize,
+                slow ? "max 256 KiB/s" : "normal speed", temperatureRead(),
+                (unsigned)heapBeforeScan, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  server.send(partial ? 206 : 200, "application/octet-stream", "");
+  if (server.method() == HTTP_HEAD) return;
 
   WiFiClient client = server.client();
+  ClientArpGuard arpGuard(client.fd());
+  logWifiDriverState();
+  TarDownload transfer{client, begin, end, slow};
   bool ok = true;
-  uint8_t header[512];
-
-  dir = SD.open("/" + date);
-  f = dir.openNextFile();
-  while (f && ok) {
-    if (!f.isDirectory()) {
-      String fname = String(f.name());
-      if (fname.lastIndexOf('/') != -1) fname = fname.substring(fname.lastIndexOf('/') + 1);
-      String arcName = date + "/" + fname;
-      uint32_t sz = f.size();
-      tarBuildHeader(header, arcName, sz);
-      if (!dlSendAll(client, header, 512)) { ok = false; break; }
-      uint32_t rem = sz;
-      while (rem > 0 && ok) {
-        size_t toRead = rem < sizeof(wbuf) ? rem : sizeof(wbuf);
-        if (f.read(wbuf, toRead) != toRead || !dlSendAll(client, wbuf, toRead)) ok = false;   // wbuf свободен: запись на паузе
-        rem -= toRead;
-      }
-      if (ok && (sz % 512) != 0) {
-        uint32_t pad = 512 - (sz % 512);
-        memset(wbuf, 0, pad);
-        if (!dlSendAll(client, wbuf, pad)) ok = false;
-      }
-    }
-    f = dir.openNextFile();
+  for (File f = dir.openNextFile(); f && transfer.position < end; f = dir.openNextFile()) {
+    if (f.isDirectory()) continue;
+    const uint32_t size = f.size();
+    snprintf(tarName, sizeof(tarName), "%s/%s", date.c_str(), f.name());
+    tarBuildHeader(header, tarName, size, (unsigned long)f.getLastWrite());
+    ok = transfer.addBytes(header, sizeof(header)) && transfer.addFile(f, size);
+    if (!ok) break;
+    const size_t pad = (512 - size % 512) % 512;
+    memset(header, 0, pad);
+    if (!(ok = transfer.addBytes(header, pad))) break;
+    if (transfer.position >= end) break;
   }
   dir.close();
-  if (ok) {
-    memset(wbuf, 0, 1024);
-    dlSendAll(client, wbuf, 1024);
+  if (ok && transfer.position < end) {
+    memset(header, 0, sizeof(header));
+    ok = transfer.addBytes(header, sizeof(header)) && transfer.addBytes(header, sizeof(header));
   }
-  delay(20);
-  client.stop();
+  ok = ok && transfer.flush() && transfer.queued == end - begin;
+  Serial.printf("[TAR] %s: %u/%u bytes queued in complete buffers, chip %.1f C\n",
+                ok ? "Done" : "Stopped", (unsigned)transfer.queued, (unsigned)(end - begin), temperatureRead());
+  logWifiDriverState();
+  if (!ok) client.stop();
 }
 
 void handleDownload() {
-  if (sdTest.running) { server.send(409, "text/plain", "SD test running; wait until completion"); return; }
   String path = server.arg("file");
   if (!path.startsWith("/") || path.indexOf("..") != -1) {
     server.send(400, "text/plain", "Invalid path"); return;
   }
-  portalPause();
+  if (!downloadReady()) return;
+  Serial.printf("[DL] Opening %s\n", path.c_str());
+  const uint32_t started = millis();
   File f = SD.open(path, FILE_READ);
   if (!f || f.isDirectory()) {
     server.send(404, "text/plain", "File not found"); return;
   }
+  const size_t size = f.size();
+  char tag[48];
+  snprintf(tag, sizeof(tag), "\"file-%u-%u\"", (unsigned)size, (unsigned)f.getLastWrite());
+  const String ifRange = server.header("If-Range");
+  const String range = server.header("Range");
+  const bool partial = size > 0 && range.length() && (!ifRange.length() || ifRange == tag);
+  size_t begin = 0, end = size;
+  server.sendHeader("Accept-Ranges", "bytes");
+  server.sendHeader("ETag", tag);
+  if (partial && !parseByteRange(range.c_str(), size, begin, end)) {
+    server.sendHeader("Content-Range", "bytes */" + String(size));
+    server.send(416, "text/plain", "Requested range is not available");
+    return;
+  }
+  if (partial) {
+    server.sendHeader("Content-Range",
+                      "bytes " + String(begin) + "-" + String(end - 1) + "/" + String(size));
+  }
+  if (begin && !f.seek(begin)) {
+    Serial.printf("[DL] SD seek failed: %s at %u\n", path.c_str(), (unsigned)begin);
+    server.send(500, "text/plain", "Seek failed");
+    return;
+  }
   String fname = path.substring(path.lastIndexOf('/') + 1);
+  Serial.printf("[DL] Opened %s: bytes %u..%u of %u in %lu ms\n",
+                fname.c_str(), (unsigned)begin, (unsigned)(end ? end - 1 : 0), (unsigned)size,
+                (unsigned long)(millis() - started));
   server.sendHeader("Content-Disposition", "attachment; filename=\"" + fname + "\"");
-  server.setContentLength(f.size());
+  server.setContentLength(end - begin);
+  server.send(partial ? 206 : 200, "application/octet-stream", "");
+  if (server.method() == HTTP_HEAD) { f.close(); return; }
+  WiFiClient client = server.client();
+  ClientArpGuard arpGuard(client.fd());
+  logWifiDriverState();
+  const size_t block = server.arg("sd_kib") == "4" ? SD_DOWNLOAD_BLOCK : RING_BYTES;
+  if (DL_DEBUG) Serial.printf("[DL] RAM buffer block %u bytes\n", (unsigned)block);
+  const bool ok = streamLogPayload(f, client, end - begin, block);
+  f.close();
+  if (ok) {
+    Serial.printf("[DL] Queued %u bytes to TCP in %lu ms\n",
+                  (unsigned)(end - begin), (unsigned long)(millis() - started));
+  } else {
+    errLog("file download stopped: %s at %u of %u", path.c_str(), (unsigned)begin, (unsigned)size);
+    client.stop();
+  }
+  logWifiDriverState();
+}
+
+
+static void logWifiTestState(const char* stage) {
+  wifi_sta_list_t stations{};
+  const float chipTemp = temperatureRead();
+  if (esp_wifi_ap_get_sta_list(&stations) == ESP_OK && stations.num == 1) {
+    Serial.printf("[WiFiTest] %s: chip %.1f C, client RSSI %d dBm, heap %u bytes\n",
+                  stage, chipTemp, stations.sta[0].rssi, (unsigned)ESP.getFreeHeap());
+  } else {
+    Serial.printf("[WiFiTest] %s: chip %.1f C, heap %u bytes\n",
+                  stage, chipTemp, (unsigned)ESP.getFreeHeap());
+  }
+}
+
+
+static bool isWifiTestSample(const String& path) {
+  return path.startsWith("/") && path.endsWith(".hs") && path.indexOf("..") == -1;
+}
+
+static String encodePortalPath(const String& path) {
+  static const char hex[] = "0123456789ABCDEF";
+  String encoded;
+  encoded.reserve(path.length());
+  for (size_t i = 0; i < path.length(); ++i) {
+    const uint8_t c = path[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.') {
+      encoded += static_cast<char>(c);
+    } else {
+      encoded += '%';
+      encoded += hex[c >> 4];
+      encoded += hex[c & 0x0F];
+    }
+  }
+  return encoded;
+}
+
+void handleWifiTest() {
+  // Stop CAN logging so its SD activity cannot affect the RAM comparison.
+  if (sdTest.running) {
+    server.send(409, "text/plain", "SD test running; wait until completion");
+    return;
+  }
+  portalPause();
+  if (!pauseAck) {
+    server.send(503, "text/plain", "Logger still closing");
+    return;
+  }
+
+  const String sample = server.arg("file");
+  if (sample.length()) {
+    if (!isWifiTestSample(sample)) {
+      server.send(400, "text/plain", "Invalid log path");
+      return;
+    }
+    File f = SD.open(sample, FILE_READ);
+    if (!f || f.isDirectory() || f.read(wbuf, sizeof(wbuf)) != sizeof(wbuf)) {
+      server.send(404, "text/plain", "Log sample unavailable or too short");
+      return;
+    }
+    f.close();
+    Serial.printf("[WiFiTest] Sample: %s, first %u bytes loaded and SD file closed\n",
+                  sample.c_str(), (unsigned)sizeof(wbuf));
+  } else {
+    for (size_t i = 0; i < sizeof(wbuf); ++i) wbuf[i] = i % 251;
+  }
+  const size_t total = server.arg("large") == "1" ? 12U * 1024 * 1024 : 64U * 1024;
+  server.sendHeader("Content-Disposition", "attachment; filename=\"wifi-test.bin\"");
+  server.sendHeader("Accept-Ranges", "none");
+  server.setContentLength(total);
+  Serial.printf("[WiFiTest] Starting %u bytes from RAM\n", (unsigned)total);
+  logWifiTestState("Start");
   server.send(200, "application/octet-stream", "");
   WiFiClient client = server.client();
-  while (f.available()) {
-    size_t n = f.read(wbuf, sizeof(wbuf));                          // wbuf свободен: запись на паузе
-    if (n == 0 || !dlSendAll(client, wbuf, n)) break;
+  logWifiDriverState();
+  const uint32_t started = millis();
+  size_t offset = 0;
+  while (offset < total) {
+    const size_t remaining = total - offset;
+    const size_t chunk = remaining < sizeof(wbuf) ? remaining : sizeof(wbuf);
+    if (!dlSendAll(client, wbuf, chunk)) break;
+    offset += chunk;
   }
-  f.close(); delay(20); client.stop();
+  const bool ok = offset == total;
+  if (!ok) client.stop();
+  Serial.printf("[WiFiTest] %s: %u/%u bytes in complete buffers, %lu ms\n",
+                ok ? "Done" : "Stopped", (unsigned)offset, (unsigned)total,
+                (unsigned long)(millis() - started));
+  logWifiTestState(ok ? "End" : "After failure");
+  logWifiDriverState();
+}
+
+
+void handleWifiTestPage() {
+  // Existing direct diagnostic URLs still work.
+  if (server.arg("run") == "1" || server.hasArg("large") || server.hasArg("file")) {
+    handleWifiTest();
+    return;
+  }
+
+  const String sample = server.arg("sample");
+  String html = htmlHead(TR("Тест Wi-Fi", "Wi-Fi test"));
+  html += "<h2>" + TR("Тест Wi-Fi", "Wi-Fi test") + "</h2>"
+          "<p><a href='/'>&larr; " + TR("На главную", "Home") + "</a></p>"
+          "<p><a href='/wifi-test?run=1'>" + TR("Короткий тест из RAM (64 КиБ)", "Short RAM test (64 KiB)") + "</a></p>"
+          "<p><a href='/wifi-test?large=1'>" + TR("Длинный тест из RAM (12 МиБ)", "Long RAM test (12 MiB)") + "</a></p>";
+  if (isWifiTestSample(sample)) {
+    html += "<p>" + TR("Образец из файла", "Sample from log") + ": <strong>" +
+            htmlEscape(sample.substring(sample.lastIndexOf('/') + 1)) + "</strong></p>"
+            "<p><a href='/wifi-test?large=1&amp;file=" + encodePortalPath(sample) + "'>" +
+            TR("Тест с этим образцом из RAM (12 МиБ)", "Test this sample from RAM (12 MiB)") + "</a></p>";
+    const String date = sample.substring(1, 11);
+    if (isValidDateFolder(date)) {
+      html += "<p><a href='/logs?date=" + date + "'>" + TR("К файлам за этот день", "Back to this day's logs") + "</a></p>";
+    }
+  } else {
+    html += "<p><a href='/logs'>" + TR("Выбрать лог для теста", "Choose a log to test") + "</a></p>";
+  }
+  server.send(200, "text/html; charset=utf-8", html + "</body></html>");
 }
 
 void handleLogsPage() {
@@ -1173,21 +1823,51 @@ void handleLogsPage() {
     pageBegin(TR("Логи", "Logs"));
     server.sendContent("<h2>" + TR("Логи за ", "Logs for ") + date + "</h2>"
             "<p><a href='/logs'>&larr; " + TR("Назад к списку дат", "Back to dates") + "</a> | "
-            "<a href='/download_tar?date=" + date + "'>" + TR("Скачать весь день (TAR)", "Download whole day (TAR)") + "</a></p><ul>");
+            "<a href='/download_tar?date=" + date + "'>" + TR("Скачать весь день (TAR)", "Download whole day (TAR)") + "</a> | "
+            "<a href='/download_tar?date=" + date + "&amp;slow=1'>" + TR("TAR с лимитом 256 КиБ/с", "TAR at up to 256 KiB/s") + "</a></p><ul>");
+    const uint32_t started = micros();
+    uint32_t sdStarted = started;
     File dir = SD.open("/" + date);
+    uint32_t sdUs = micros() - sdStarted;
+    unsigned fileCount = 0;
+    String rows;
+    rows.reserve(1400);
     if (dir) {
+      sdStarted = micros();
       File f = dir.openNextFile();
+      sdUs += micros() - sdStarted;
       while (f) {
         if (!f.isDirectory()) {
+          sdStarted = micros();
+          const size_t sz = f.size();
+          sdUs += micros() - sdStarted;
           String fname = String(f.name());
           if (fname.lastIndexOf('/') != -1) fname = fname.substring(fname.lastIndexOf('/') + 1);
-          size_t sz = f.size();
-          server.sendContent("<li>" + fname + " (" + String(sz / 1024) + " KB) — <a href='/download?file=/" + date + "/" + fname + "'>" + TR("Скачать", "Download") + "</a></li>");
+          const String path = "/" + date + "/" + fname;
+          const String encoded = encodePortalPath(path);
+          rows += "<li>" + htmlEscape(fname) + " (" + String(sz / 1024) + " KB) — <a href='/download?file=" +
+                  encoded + "'>" + TR("Скачать", "Download") + "</a>";
+          if (sz >= sizeof(wbuf) && isWifiTestSample(path)) {
+            rows += " | <a href='/wifi-test?sample=" + encoded + "'>" + TR("Тест Wi-Fi с логом", "Wi-Fi test with log") + "</a>";
+          }
+          rows += "</li>";
+          ++fileCount;
+          if (rows.length() >= 1200) {
+            if (!server.client().connected()) break;
+            server.sendContent(rows);
+            rows.remove(0);
+          }
         }
+        sdStarted = micros();
         f = dir.openNextFile();
+        sdUs += micros() - sdStarted;
       }
       dir.close();
     }
+    if (rows.length() && server.client().connected()) server.sendContent(rows);
+    Serial.printf("[LIST] %s: %u files, SD %lu ms, total %lu ms\n",
+                  date.c_str(), fileCount, (unsigned long)(sdUs / 1000),
+                  (unsigned long)((uint32_t)(micros() - started) / 1000));
     server.sendContent("</ul>");
   } else {
     pageBegin(TR("Логи", "Logs"));
@@ -1361,6 +2041,56 @@ static void sleepLoop() {
   }
 }
 
+static bool startPortalAp(bool use5G) {
+  if (!WiFi.mode(WIFI_AP)) return false;
+  const esp_err_t country = esp_wifi_set_country_code("RU", true);
+  const wifi_band_mode_t band = use5G ? WIFI_BAND_MODE_5G_ONLY : WIFI_BAND_MODE_2G_ONLY;
+  if (!WiFi.setBandMode(band)) {
+    Serial.printf("[WiFi] Band selection failed: %s\n", use5G ? "5 GHz" : "2.4 GHz");
+    return false;
+  }
+  if (!WiFi.softAP(AP_SSID, AP_PASS, use5G ? AP_5GHZ_CHANNEL : AP_2GHZ_CHANNEL, false, 1)) return false;
+
+  const uint8_t protocols = use5G
+      ? WIFI_PROTOCOL_11A | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_11AC | WIFI_PROTOCOL_11AX
+      : WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N;
+  const esp_err_t protocol = esp_wifi_set_protocol(WIFI_IF_AP, protocols);
+  if (protocol != ESP_OK) {
+    Serial.printf("[WiFi] Protocol selection failed: %s\n", esp_err_to_name(protocol));
+    return false;
+  }
+  const esp_err_t bandwidth = esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+  const esp_err_t limit = esp_wifi_set_max_tx_power(AP_MAX_TX_POWER);
+  const esp_err_t ps = esp_wifi_set_ps(WIFI_PS_NONE);
+  if (limit != ESP_OK || bandwidth != ESP_OK || ps != ESP_OK) {
+    Serial.printf("[WiFi] AP option failed: bandwidth=%s tx=%s ps=%s\n",
+                  esp_err_to_name(bandwidth), esp_err_to_name(limit), esp_err_to_name(ps));
+    return false;
+  }
+
+  uint8_t channel = 0;
+  wifi_second_chan_t secondary{};
+  wifi_bandwidth_t actualBw = WIFI_BW_HT20;
+  int8_t power = 0;
+  const esp_err_t channelResult = esp_wifi_get_channel(&channel, &secondary);
+  const esp_err_t bwResult = esp_wifi_get_bandwidth(WIFI_IF_AP, &actualBw);
+  const esp_err_t powerResult = esp_wifi_get_max_tx_power(&power);
+  if (powerResult != ESP_OK || power > AP_MAX_TX_POWER) {
+    Serial.printf("[WiFi] TX limit check failed: %s, readback %.2f dBm\n",
+                  esp_err_to_name(powerResult), power / 4.0);
+    WiFi.mode(WIFI_OFF);
+    return false;
+  }
+  Serial.printf("[WiFi] AP %s, channel %u (%s), country %s, BW=%u (%s), ps=%s, IP %s\n",
+                use5G ? "5 GHz" : "2.4 GHz", (unsigned)channel,
+                esp_err_to_name(channelResult), esp_err_to_name(country),
+                bwResult == ESP_OK ? (unsigned)actualBw : 99, esp_err_to_name(bwResult),
+                esp_err_to_name(ps), WiFi.softAPIP().toString().c_str());
+  Serial.printf("[WiFi] TX limit %.2f dBm (requested max %.2f dBm)\n",
+                power / 4.0, AP_MAX_TX_POWER / 4.0);
+  return true;
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_BOOT, INPUT_PULLUP);
@@ -1394,35 +2124,28 @@ void setup() {
   // Запись уже идёт. Монитор порта ждём, только если подключён USB-хост.
   if (usbHostConnected()) { uint32_t t0 = millis(); while (!Serial && millis() - t0 < 1500) delay(10); }
   Serial.println("\n=== dual_can_fd_sniffer " FW_VERSION " ===");
+  const auto reset = esp_reset_reason();
+  Serial.printf("[BOOT] Reset reason %d%s\n", (int)reset, reset == ESP_RST_BROWNOUT ? " (brownout)" : "");
   if (rtcOk) Serial.printf("RTC: %s\n", fmtDateTime(rtcTime).c_str());
   else Serial.println(rtc.present ? "RTC: time invalid" : "RTC: not found");
   Serial.printf("SD: %s\n", sdReady ? "OK" : "FAIL");
 
-// --- WiFi 5 ГГц (Wi-Fi 6 / 802.11ax) ---
-WiFi.mode(WIFI_AP);
-esp_err_t cc = esp_wifi_set_country_code("RU", true);
-Serial.printf("Country code RU: %s\n", esp_err_to_name(cc));
-
-WiFi.setBandMode(WIFI_BAND_MODE_5G_ONLY);
-
-uint8_t proto = WIFI_PROTOCOL_11A | WIFI_PROTOCOL_11N
-              | WIFI_PROTOCOL_11AC | WIFI_PROTOCOL_11AX;
-esp_err_t pe = esp_wifi_set_protocol(WIFI_IF_AP, proto);
-Serial.printf("802.11ax: %s\n", esp_err_to_name(pe));
-
-esp_wifi_set_max_tx_power(40);   // 10 dBm
-
-bool apOk = WiFi.softAP(AP_SSID, AP_PASS, 36);
-if (!apOk) {
-  Serial.println("AP 5G: FAIL, fallback 2.4G");
-  WiFi.setBandMode(WIFI_BAND_MODE_2G_ONLY);
-  apOk = WiFi.softAP(AP_SSID, AP_PASS, 6);
-}
-Serial.printf("AP: %s, IP %s, 10 dBm\n",
-              apOk ? "OK" : "FAIL", WiFi.softAPIP().toString().c_str());
-apStartMs = millis();
-apActive = apOk;
-
+  apActive = startPortalAp(AP_PREFER_5GHZ != 0);
+  if (!apActive) {
+    WiFi.mode(WIFI_OFF);
+    Serial.println("[WiFi] AP startup failed, trying the other band");
+    apActive = startPortalAp(AP_PREFER_5GHZ == 0);
+    if (!apActive) {
+      WiFi.mode(WIFI_OFF);
+      Serial.println("[WiFi] AP unavailable on both bands");
+    }
+  }
+  apStartMs = millis();
+  Serial.printf("[WiFi] Free heap after AP start: %u (max block %u), DMA free %u (max block %u), RTC free %u\n",
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_RTCRAM));
 
   auto portalRoute = [](const char* path, HTTPMethod method, void (*handler)()) {
     server.on(path, method, [handler]() {
@@ -1442,10 +2165,13 @@ apActive = apOk;
   portalRoute("/api/config", HTTP_POST, handleConfigSave);
   portalRoute("/api/delete-day", HTTP_POST, handleDeleteDay);
   portalRoute("/download", HTTP_ANY, handleDownload);
+  portalRoute("/wifi-test", HTTP_GET, handleWifiTestPage);
+  const char* downloadHeaders[] = {"Range", "If-Range"};
+  server.collectHeaders(downloadHeaders, 2);
   portalRoute("/download_tar", HTTP_ANY, handleDownloadTar);
   portalRoute("/errors", HTTP_ANY, handleErrorsPage);
   portalRoute("/api/delete-errors", HTTP_POST, handleDeleteErrors);
-  server.begin();
+  if (apActive) server.begin();
 }
 
 // loop(): портал, кнопка, сон. Запись идёт в задаче loggerTaskFn.
@@ -1458,6 +2184,11 @@ void loop() {
     if (millis() - lastStaPoll >= STA_POLL_MS) {
       lastStaPoll = millis();
       if (WiFi.softAPgetStationNum() > 0) {
+        static uint32_t lastIdleTempMs = 0;
+        if (millis() - lastIdleTempMs >= PORTAL_TEMP_PERIOD_MS) {
+          lastIdleTempMs = millis();
+          Serial.printf("[TEMP] Portal: chip %.1f C\n", temperatureRead());
+        }
         if (!(pauseMask & PAUSE_PORTAL)) portalPause();
         hadClient = true;
       } else if (sdTest.running) { /* keep portal available until the test completes */ }
